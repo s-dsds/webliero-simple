@@ -181,13 +181,7 @@ COMMAND_REGISTRY.add("reset", ["!reset: resets to last settings loaded from data
 },  COMMAND.ADMIN_ONLY);
 
 
-COMMAND_REGISTRY.add("poolreload", ["!poolreload: reloads the map pool from database from database"], (player) => {
-    poolRef = fdb.ref(`${baseRoomName}/${CONFIG.room_id}/pool`);
-    mypool = {};
-    mypoolIdx = [];
-    listenForPoolEvents();
-    return false;
-}, COMMAND.ADMIN_ONLY);
+// ("!poolreload" is in zz_poolreload.js)
 
 COMMAND_REGISTRY.add("poolshuffle", ["!poolshuffle: shuffles map pool"], (player) => {
     shufflePool();
