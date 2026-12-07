@@ -25,7 +25,19 @@
 //     idleLeaveMin: 15,           // a called bot leaves after this many minutes
 //                                 // with nobody in the game (0 = it stays)
 //     cooldownSec: 20,            // time between two calls
+//     minBots: 1,                 // how many bots play when no person does
+//                                 // (default 1; 0 = the room calls none by itself)
 //   }
+//
+// The room keeps minBots bots in the game by itself. It looks every few
+// seconds: when no person is playing (an empty room, or everyone watching;
+// the moment the last player goes to the spectators) and fewer than minBots
+// bots are, it first tells the bots that sit with the spectators because
+// someone said "!bot spec" to play again (a line "!bot play" from the room,
+// shown to that bot only), then calls the ones that are missing, one at a
+// time. Bots called this way stay (no idleLeaveMin). While a person plays
+// the room calls nobody: "!bot leave" or "!bot spec" then holds for as long
+// as someone is in the game.
 //
 // The token dies with the room: a room that is launched again has a new
 // code and needs a new token.
@@ -44,6 +56,13 @@
     const COLORS = [[220, 60, 60], [60, 120, 220], [60, 200, 100], [230, 170, 40], [170, 80, 210]]
     const ADD = new Set(["add", "more", "call", "new", "spawn", "come", "+"])
     const COLOR = 0xE8C36A
+    const MIN_BOTS = 1             // CONFIG.bot.minBots when it is not set
+    const KEEP_EVERY_MS = 2000     // how often the room looks
+    const SETTLE_MS = 8000         // nobody playing for this long before it acts (teams are cleared for a moment between games)
+    const BENCH_MS = 20000         // a bot seen with the spectators this long is benched, not on its way in
+    const TOLD_MS = 30000          // time a benched bot has to come back after "!bot play"
+    const RETRY_MS = 120000        // after a call that brought no bot
+    const ROOM = { name: "the room (nobody playing)" }
 
     // (kept across a reload of this file)
     const S = window.__botCalls = window.__botCalls || { askedAt: 0, pending: null, hintAt: 0 }
@@ -68,7 +87,8 @@
         if (here(p.name)) { S.pending = null; return }   // it says hello by itself
         if (Date.now() - p.at >= WAIT_MS) {
             S.pending = null
-            say("the bot did not make it in. !bot to try again")
+            if (p.auto) S.retryAt = Date.now() + RETRY_MS      // (the room's own call: it tries again later, without a word)
+            else say("the bot did not make it in. !bot to try again")
             return
         }
         setTimeout(watch, 2000)
@@ -77,28 +97,41 @@
     // what ext-proxy answered: a bot is coming, or why none is
     const answered = (pending, status) => {
         if (S.pending !== pending) return
-        if (status == 200) { say(`${pending.as} (a bot) is on its way, called by ${pending.by}. !bot leave sends the bots away`); return }
+        if (status == 200) {
+            if (!pending.auto) say(`${pending.as} (a bot) is on its way, called by ${pending.by}. !bot leave sends the bots away`)
+            else if (peopleHere().length) say(`nobody is playing: ${pending.as} (a bot) is on its way`)
+            return
+        }
         S.pending = null
+        if (pending.auto) {                                    // (the room's own call: it tries again later, without a word)
+            if (status != 503 && status != 429) console.log("bot calls: ext-proxy answered " + status)
+            S.retryAt = Date.now() + RETRY_MS
+            return
+        }
         S.askedAt = 0
         if (status == 503) say("no bot could come: they are all busy in other rooms. try again later")
         else if (status == 429) say("a bot was called a moment ago, try again in a few seconds")
         else { console.log("bot calls: ext-proxy answered " + status); say("no bot could come right now") }
     }
 
-    const call = (player) => {
+    // (auto: the room's own call, to keep minBots in the game: it says nothing
+    // when it cannot call, and the bot it gets stays)
+    const call = (player, auto) => {
         const c = conf(), now = Date.now()
-        if (!ready()) { say("bots can't be called in this room right now", player); return }
-        if (S.pending) { say("a bot is already on its way", player); return }
+        const no = (msg) => { if (!auto) say(msg, player) }
+        if (!ready()) { no("bots can't be called in this room right now"); return }
+        if (S.pending) { no("a bot is already on its way"); return }
         const wait = (c.cooldownSec == null ? 20 : c.cooldownSec) * 1000 - (now - S.askedAt)
-        if (wait > 0) { say(`a bot was called a moment ago, try again in ${Math.ceil(wait / 1000)} s`, player); return }
+        if (wait > 0) { no(`a bot was called a moment ago, try again in ${Math.ceil(wait / 1000)} s`); return }
         const free = freeName()
-        if (!free) { say("that's a lot of bots already", player); return }
+        if (!free) { no("that's a lot of bots already"); return }
         const [name, i] = free
         const col = COLORS[i % COLORS.length]
         const botSet = Object.assign({}, c.set)
         const idle = c.idleLeaveMin == null ? 15 : c.idleLeaveMin
-        if (idle > 0) botSet.__predIdleLeaveMin = idle
-        const pending = { name: name.toLowerCase(), as: name, by: player.name, at: now }
+        if (auto) delete botSet.__predIdleLeaveMin
+        else if (idle > 0) botSet.__predIdleLeaveMin = idle
+        const pending = { name: name.toLowerCase(), as: name, by: player.name, at: now, auto: !!auto }
         S.askedAt = now
         S.pending = pending
         // (text/plain: a request the browser sends without asking first)
@@ -112,6 +145,32 @@
         }).then((r) => answered(pending, r.status), (e) => { console.log("bot calls: " + e); answered(pending, 0) })
         setTimeout(watch, 2000)
     }
+
+    // minBots bots in the game when no person is (see the top of the file)
+    S.keep = () => {
+        const c = conf(), now = Date.now()
+        const min = c.minBots == null ? MIN_BOTS : +c.minBots
+        const list = room.getPlayerList()
+        const bots = list.filter((p) => isBotName(p.name))
+        const bench = S.bench = S.bench || {}, told = S.told = S.told || {}
+        for (const id in bench) if (!bots.some((b) => b.id == id && b.team == 0)) { delete bench[id]; delete told[id] }
+        const playing = bots.filter((b) => b.team != 0).length
+        if (!ready() || !(min > 0) || list.some((p) => !isBotName(p.name) && p.team != 0) || playing >= min) { S.shortSince = 0; return }
+        if (!S.shortSince) S.shortSince = now
+        if (now - S.shortSince < SETTLE_MS) return
+        let need = min - playing
+        for (const b of bots) {
+            if (b.team != 0) continue
+            if (!bench[b.id]) bench[b.id] = now
+            if (now - bench[b.id] < BENCH_MS) { need--; continue }           // on its way into the game
+            if (!told[b.id]) { told[b.id] = now; announce("!bot play: nobody is playing", b, COLOR) }
+            if (now - told[b.id] < TOLD_MS) need--                           // (one that does not come back is not counted on)
+        }
+        if (need <= 0 || S.pending || now < (S.retryAt || 0)) return
+        call(ROOM, true)
+    }
+    if (S.keepTimer) clearInterval(S.keepTimer)
+    S.keepTimer = setInterval(() => { try { S.keep() } catch (e) { console.log("bot calls: " + e) } }, KEEP_EVERY_MS)
 
     // (this room's registry hides the chat line unless the command returns true)
     const command = (player, arg) => {
