@@ -32,10 +32,10 @@
 // The room keeps minBots bots in the game by itself. It looks every few
 // seconds: when no person is playing (an empty room, or everyone watching;
 // the moment the last player goes to the spectators) and fewer than minBots
-// bots are, it first tells the bots that sit with the spectators because
-// someone said "!bot spec" to play again (a line "!bot play" from the room,
-// shown to that bot only), then calls the ones that are missing, one at a
-// time. Bots called this way stay (no idleLeaveMin). While a person plays
+// bots are, it tells the bots that sit with the spectators because someone
+// said "!bot spec" to play again (a line "!bot play" from the room, shown
+// to that bot only), and calls bots, one at a time, until minBots are in
+// the room. Bots called this way stay (no idleLeaveMin). While a person plays
 // the room calls nobody: "!bot leave" or "!bot spec" then holds for as long
 // as someone is in the game.
 //
@@ -60,7 +60,6 @@
     const KEEP_EVERY_MS = 2000     // how often the room looks
     const SETTLE_MS = 8000         // nobody playing for this long before it acts (teams are cleared for a moment between games)
     const BENCH_MS = 20000         // a bot seen with the spectators this long is benched, not on its way in
-    const TOLD_MS = 30000          // time a benched bot has to come back after "!bot play"
     const RETRY_MS = 120000        // after a call that brought no bot
     const ROOM = { name: "the room (nobody playing)" }
 
@@ -158,15 +157,17 @@
         if (!ready() || !(min > 0) || list.some((p) => !isBotName(p.name) && p.team != 0) || playing >= min) { S.shortSince = 0; return }
         if (!S.shortSince) S.shortSince = now
         if (now - S.shortSince < SETTLE_MS) return
-        let need = min - playing
         for (const b of bots) {
             if (b.team != 0) continue
             if (!bench[b.id]) bench[b.id] = now
-            if (now - bench[b.id] < BENCH_MS) { need--; continue }           // on its way into the game
-            if (!told[b.id]) { told[b.id] = now; announce("!bot play: nobody is playing", b, COLOR) }
-            if (now - told[b.id] < TOLD_MS) need--                           // (one that does not come back is not counted on)
+            // (a bot seen with the spectators for a while is benched, not on its way in: told once)
+            if (now - bench[b.id] >= BENCH_MS && !told[b.id]) { told[b.id] = now; announce("!bot play: nobody is playing", b, COLOR) }
         }
-        if (need <= 0 || S.pending || now < (S.retryAt || 0)) return
+        // A bot that is here counts, in the game or not: only the ones missing
+        // from the room are called. (Counting the ones in the game filled the
+        // room with bots on a map they wait out with the spectators, a race
+        // before its start: every bot that came sat down and the next was called.)
+        if (bots.length >= min || S.pending || now < (S.retryAt || 0)) return
         call(ROOM, true)
     }
     if (S.keepTimer) clearInterval(S.keepTimer)
